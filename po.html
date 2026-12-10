@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>po.py</title>
+<style>:root{color-scheme:dark light}body{margin:0;background:#0f1115;color:#d7dae0;font:14px/1.5 ui-monospace,Consolas,monospace}
+@media(prefers-color-scheme:light){body{background:#fafafa;color:#1b1d23}}pre{margin:0;padding:16px;white-space:pre-wrap}.e{color:#f0616d}</style></head>
+<body><pre id="out"></pre><script>
+/* py2web runtime: Python semantics on top of JavaScript. Works in Node and browsers.
+ * Value model: int=JS number (safe-integer range, overflow raises OverflowError), float=Float box,
+ * str=string, list=Array, tuple=Array flagged __t, dict=PyDict, set=PySet, None=null, bool=boolean. */
+const py = (() => {
+'use strict';
+class Float { constructor(v) { this.v = v; } }
+const F = v => new Float(v);
+class KW { constructor(o) { this.o = o; } }
+class Slice { constructor(l, h, s) { this.l = l; this.h = h; this.s = s; } }
+class PyObject {}
+PyObject.__isclass = true; PyObject.__pyname = 'object';
+class BaseException extends Error {
+  constructor(...a) { super(); this.args = tuple(a); }
+  __init__(...a) { this.args = tuple(a); }
+}
+BaseException.__isclass = true; BaseException.__pyname = 'BaseException';
+const b = {}, E = { BaseException };
+const mk = (n, p) => { const c = { [n]: class extends p {} }[n]; c.__pyname = n; return c; };
+for (const [n, p] of [['Exception','BaseException'],['ArithmeticError','Exception'],['ZeroDivisionError','ArithmeticError'],
+  ['OverflowError','ArithmeticError'],['LookupError','Exception'],['IndexError','LookupError'],['KeyError','LookupError'],
+  ['ValueError','Exception'],['TypeError','Exception'],['AttributeError','Exception'],['NameError','Exception'],
+  ['RuntimeError','Exception'],['RecursionError','RuntimeError'],['NotImplementedError','RuntimeError'],
+  ['AssertionError','Exception'],['StopIteration','Exception'],['OSError','Exception'],['ImportError','Exception']]) E[n] = mk(n, E[p]);
+Object.assign(b, E);
+const err = (n, m) => new E[n](m);
+
+// ---- hashing containers -------------------------------------------------------------------
+function norm(k) {
+  const t = typeof k;
+  if (t === 'string' || t === 'number') return k;
+  if (t === 'boolean') return +k;
+  if (k === null) return null;
+  if (k instanceof Float) return Number.isInteger(k.v) ? k.v : '\0f' + k.v;
+  if (Array.isArray(k)) {
+    if (!k.__t) throw err('TypeError', "unhashable type: 'list'");
+    return '\0t' + k.map(x => { const n = norm(x); return typeof n + ':' + String(n); }).join('\0');
+  }
+  if (k instanceof HMap) throw err('TypeError', `unhashable type: '${typeName(k)}'`);
+  return k;
+}
+class HMap {
+  constructor() { this.m = new Map(); }
+  get size() { return this.m.size; }
+  has(k) { return this.m.has(norm(k)); }
+  get(k) { const e = this.m.get(norm(k)); return e && e[1]; }
+  set(k, v) { const n = norm(k), e = this.m.get(n); if (e) e[1] = v; else this.m.set(n, [k, v]); }
+  delete(k) { return this.m.delete(norm(k)); }
+  clear() { this.m.clear(); }
+  *keys() { for (const e of this.m.values()) yield e[0]; }
+  *values() { for (const e of this.m.values()) yield e[1]; }
+  *entries() { for (const e of this.m.values()) yield e; }
+}
+class PyDict extends HMap {}
+class PySet extends HMap { add(x) { this.set(x, true); } }
+class PyRange {
+  constructor(a, b, c) { this.start = a; this.stop = b; this.step = c; }
+  get length() { const { start: a, stop: b, step: s } = this; return Math.max(0, s > 0 ? Math.ceil((b - a) / s) : Math.ceil((a - b) / -s)); }
+  *[Symbol.iterator]() { const { start: a, stop: b, step: s } = this; if (s > 0) for (let i = a; i < b; i += s) yield i; else for (let i = a; i > b; i += s) yield i; }
+}
+const tuple = a => { a.__t = true; return a; };
+const dict = pairs => { const d = new PyDict(); for (const [k, v] of pairs) d.set(k, v); return d; };
+const set = items => { const s = new PySet(); for (const x of items) s.add(x); return s; };
+
+// ---- numbers ------------------------------------------------------------------------------
+const isNum = x => typeof x === 'number' || typeof x === 'boolean' || x instanceof Float;
+const num = x => typeof x === 'number' ? x : x instanceof Float ? x.v : +x;
+const isInt = x => typeof x === 'number' || typeof x === 'boolean';
+const ichk = r => { if (!Number.isSafeInteger(r)) throw err('OverflowError', 'integer exceeds 2**53 (arbitrary-precision int not yet supported by py2web)'); return r; };
+function typeName(x) {
+  if (x === null || x === undefined) return 'NoneType';
+  switch (typeof x) {
+    case 'boolean': return 'bool'; case 'number': return 'int'; case 'string': return 'str'; case 'function': return x.__isclass ? 'type' : 'function';
+  }
+  if (x instanceof Float) return 'float';
+  if (Array.isArray(x)) return x.__t ? 'tuple' : 'list';
+  if (x instanceof PyDict) return 'dict'; if (x instanceof PySet) return 'set'; if (x instanceof PyRange) return 'range';
+  return (x.constructor && x.constructor.__pyname) || 'object';
+}
+function dunder(a, b2, name) { // user-defined operator overloads
+  if (a && typeof a[name] === 'function') { const r = a[name](b2); if (r !== undefined && r !== NotImpl) return r; }
+  return NotImpl;
+}
+const NotImpl = Symbol('NotImplemented');
+const unsup = (op, a, c) => err('TypeError', `unsupported operand type(s) for ${op}: '${typeName(a)}' and '${typeName(c)}'`);
+function numop(op, a, c, fi, ff, sym) {
+  if (isNum(a) && isNum(c)) { return (a instanceof Float || c instanceof Float) ? ff(num(a), num(c)) : fi(num(a), num(c)); }
+  throw unsup(sym, a, c);
+}
+function add(a, c) {
+  if (typeof a === 'number' && typeof c === 'number') return ichk(a + c);
+  if (typeof a === 'string' && typeof c === 'string') return a + c;
+  if (Array.isArray(a) && Array.isArray(c) && !!a.__t === !!c.__t) { const r = a.concat(c); if (a.__t) r.__t = true; return r; }
+  let r = dunder(a, c, '__add__'); if (r !== NotImpl) return r;
+  return numop('add', a, c, (x, y) => ichk(x + y), (x, y) => F(x + y), '+');
+}
+const sub = (a, c) => typeof a === 'number' && typeof c === 'number' ? ichk(a - c) : (() => { const r = dunder(a, c, '__sub__'); return r !== NotImpl ? r : numop('sub', a, c, (x, y) => ichk(x - y), (x, y) => F(x - y), '-'); })();
+function mul(a, c) {
+  if (typeof a === 'number' && typeof c === 'number') return ichk(a * c);
+  if (typeof c === 'number' && (typeof a === 'string' || Array.isArray(a))) [a, c] = [c, a];
+  if (typeof a === 'number' && (typeof c === 'string' || Array.isArray(c))) {
+    if (typeof c === 'string') return a > 0 ? c.repeat(a) : '';
+    const r = []; for (let i = 0; i < a; i++) r.push(...c); if (c.__t) r.__t = true; return r;
+  }
+  const r = dunder(a, c, '__mul__'); if (r !== NotImpl) return r;
+  return numop('mul', a, c, (x, y) => ichk(x * y), (x, y) => F(x * y), '*');
+}
+function div(a, c) {
+  const r = dunder(a, c, '__truediv__'); if (r !== NotImpl) return r;
+  if (!isNum(a) || !isNum(c)) throw unsup('/', a, c);
+  if (num(c) === 0) throw err('ZeroDivisionError', (a instanceof Float || c instanceof Float) ? 'float division by zero' : 'division by zero');
+  return F(num(a) / num(c));
+}
+function floordiv(a, c) {
+  const r = dunder(a, c, '__floordiv__'); if (r !== NotImpl) return r;
+  return numop('floordiv', a, c, (x, y) => { if (y === 0) throw err('ZeroDivisionError', 'integer division or modulo by zero'); return Math.floor(x / y); },
+    (x, y) => { if (y === 0) throw err('ZeroDivisionError', 'float floor division by zero'); return F(Math.floor(x / y)); }, '//');
+}
+const pmod = (x, y) => { const r = x % y; return r !== 0 && (r < 0) !== (y < 0) ? r + y : r; };
+function mod(a, c) {
+  if (typeof a === 'string') return pctFormat(a, c);
+  const r = dunder(a, c, '__mod__'); if (r !== NotImpl) return r;
+  return numop('mod', a, c, (x, y) => { if (y === 0) throw err('ZeroDivisionError', 'integer division or modulo by zero'); return pmod(x, y); },
+    (x, y) => { if (y === 0) throw err('ZeroDivisionError', 'float modulo by zero'); return F(pmod(x, y)); }, '%');
+}
+function pow(a, c) {
+  const r = dunder(a, c, '__pow__'); if (r !== NotImpl) return r;
+  return numop('pow', a, c, (x, y) => { if (y >= 0) return ichk(Math.pow(x, y)); if (x === 0) throw err('ZeroDivisionError', '0 cannot be raised to a negative power'); return F(Math.pow(x, y)); },
+    (x, y) => { if (x === 0 && y < 0) throw err('ZeroDivisionError', '0.0 cannot be raised to a negative power'); return F(Math.pow(x, y)); }, '** or pow()');
+}
+const bit = (name, sym, fn) => (a, c) => { if (!isInt(a) || !isInt(c)) throw unsup(sym, a, c); return ichk(Number(fn(BigInt(a), BigInt(c)))); };
+const band = bit('and', '&', (x, y) => x & y), bor = bit('or', '|', (x, y) => x | y), bxor = bit('xor', '^', (x, y) => x ^ y);
+const shl = bit('shl', '<<', (x, y) => x << y), shr = bit('shr', '>>', (x, y) => x >> y);
+const neg = a => typeof a === 'number' ? (a === 0 ? 0 : -a) : a instanceof Float ? F(-a.v) : typeof a === 'boolean' ? -a : (() => { throw err('TypeError', `bad operand type for unary -: '${typeName(a)}'`); })();
+const pos = a => isNum(a) ? (typeof a === 'boolean' ? +a : a) : (() => { throw err('TypeError', `bad operand type for unary +: '${typeName(a)}'`); })();
+const inv = a => { if (!isInt(a)) throw err('TypeError', `bad operand type for unary ~: '${typeName(a)}'`); return -num(a) - 1; };
+function iadd(a, c) { if (Array.isArray(a) && !a.__t) { for (const x of iter(c)) a.push(x); return a; } return add(a, c); }
+
+// ---- truthiness, equality, ordering ----------------------------------------------------------
+function t(x) {
+  if (x === null || x === undefined) return false;
+  switch (typeof x) { case 'boolean': return x; case 'number': return x !== 0; case 'string': return x.length > 0; }
+  if (x instanceof Float) return x.v !== 0;
+  if (Array.isArray(x)) return x.length > 0;
+  if (x instanceof HMap) return x.size > 0;
+  if (x instanceof PyRange) return x.length > 0;
+  if (typeof x.__bool__ === 'function') return t(x.__bool__());
+  if (typeof x.__len__ === 'function') return x.__len__() !== 0;
+  return true;
+}
+function eq(a, c) {
+  if (a === c) return !(a instanceof Float && Number.isNaN(a.v));
+  if (isNum(a) && isNum(c)) return num(a) === num(c);
+  if (a === null || c === null || a === undefined || c === undefined || typeof a === 'string' || typeof c === 'string') return false;
+  if (Array.isArray(a)) { if (!Array.isArray(c) || !!a.__t !== !!c.__t || a.length !== c.length) return false; for (let i = 0; i < a.length; i++) if (!eq(a[i], c[i])) return false; return true; }
+  if (a instanceof PyDict) { if (!(c instanceof PyDict) || a.size !== c.size) return false; for (const [k, v] of a.entries()) if (!c.has(k) || !eq(v, c.get(k))) return false; return true; }
+  if (a instanceof PySet) { if (!(c instanceof PySet) || a.size !== c.size) return false; for (const k of a.keys()) if (!c.has(k)) return false; return true; }
+  if (typeof a.__eq__ === 'function') return t(a.__eq__(c));
+  return false;
+}
+const OPS = { lt: ['<', '__lt__', '__gt__'], le: ['<=', '__le__', '__ge__'], gt: ['>', '__gt__', '__lt__'], ge: ['>=', '__ge__', '__le__'] };
+function rich(op, a, c) {
+  if (isNum(a) && isNum(c)) { const x = num(a), y = num(c); return op === 'lt' ? x < y : op === 'le' ? x <= y : op === 'gt' ? x > y : x >= y; }
+  if (typeof a === 'string' && typeof c === 'string') return op === 'lt' ? a < c : op === 'le' ? a <= c : op === 'gt' ? a > c : a >= c;
+  if (Array.isArray(a) && Array.isArray(c)) {
+    const n = Math.min(a.length, c.length);
+    for (let i = 0; i < n; i++) if (!eq(a[i], c[i])) return rich(op, a[i], c[i]);
+    return rich(op, a.length, c.length);
+  }
+  const [sym, m, rm] = OPS[op];
+  if (a && typeof a[m] === 'function') { const r = a[m](c); if (r !== NotImpl && r !== undefined) return t(r); }
+  if (c && typeof c[rm] === 'function') { const r = c[rm](a); if (r !== NotImpl && r !== undefined) return t(r); }
+  throw err('TypeError', `'${sym}' not supported between instances of '${typeName(a)}' and '${typeName(c)}'`);
+}
+const lt = (a, c) => typeof a === 'number' && typeof c === 'number' ? a < c : rich('lt', a, c);
+const le = (a, c) => typeof a === 'number' && typeof c === 'number' ? a <= c : rich('le', a, c);
+const gt = (a, c) => typeof a === 'number' && typeof c === 'number' ? a > c : rich('gt', a, c);
+const ge = (a, c) => typeof a === 'number' && typeof c === 'number' ? a >= c : rich('ge', a, c);
+const and = (a, f) => t(a) ? f() : a;
+const or = (a, f) => t(a) ? a : f();
+
+// ---- repr / str / format ---------------------------------------------------------------------
+function floatRepr(x) {
+  if (Number.isNaN(x)) return 'nan';
+  if (!Number.isFinite(x)) return x > 0 ? 'inf' : '-inf';
+  if (x === 0) return Object.is(x, -0) ? '-0.0' : '0.0';
+  const [m, e] = x.toExponential().split('e'), exp = +e;
+  if (exp >= -4 && exp < 16) { const s = String(x); return /[.e]/.test(s) ? s : s + '.0'; }
+  return m + 'e' + (exp < 0 ? '-' : '+') + String(Math.abs(exp)).padStart(2, '0');
+}
+function strRepr(s) {
+  const q = s.includes("'") && !s.includes('"') ? '"' : "'";
+  let o = q;
+  for (const ch of s) {
+    if (ch === q || ch === '\\') o += '\\' + ch; else if (ch === '\n') o += '\\n'; else if (ch === '\t') o += '\\t'; else if (ch === '\r') o += '\\r';
+    else if (ch < ' ' || ch === '\x7f') o += '\\x' + ch.charCodeAt(0).toString(16).padStart(2, '0'); else o += ch;
+  }
+  return o + q;
+}
+function repr(x) {
+  if (x === null || x === undefined) return 'None';
+  switch (typeof x) {
+    case 'boolean': return x ? 'True' : 'False'; case 'number': return String(x); case 'string': return strRepr(x);
+    case 'function': return x.__isclass ? `<class '${x.__pyname}'>` : `<function ${x.__pyname || 'lambda'}>`;
+  }
+  if (x instanceof Float) return floatRepr(x.v);
+  if (Array.isArray(x)) { const s = x.map(repr); return x.__t ? '(' + s.join(', ') + (x.length === 1 ? ',' : '') + ')' : '[' + s.join(', ') + ']'; }
+  if (x instanceof PyDict) return '{' + [...x.entries()].map(([k, v]) => repr(k) + ': ' + repr(v)).join(', ') + '}';
+  if (x instanceof PySet) return x.size ? '{' + [...x.keys()].map(repr).join(', ') + '}' : 'set()';
+  if (x instanceof PyRange) return x.step === 1 ? `range(${x.start}, ${x.stop})` : `range(${x.start}, ${x.stop}, ${x.step})`;
+  if (typeof x.__repr__ === 'function') return x.__repr__();
+  if (x instanceof BaseException) return `${typeName(x)}(${x.args.map(repr).join(', ')})`;
+  return `<__main__.${typeName(x)} object>`;
+}
+function str(x) {
+  if (typeof x === 'string') return x;
+  if (x && typeof x === 'object' && typeof x.__str__ === 'function') return x.__str__();
+  if (x instanceof BaseException) return x.args.length === 0 ? '' : x.args.length === 1 ? (x instanceof E.KeyError ? repr(x.args[0]) : str(x.args[0])) : repr(tuple(x.args));
+  return repr(x);
+}
+function group(s, sep) { return s.replace(/\B(?=(\d{3})+(?!\d))/g, sep); }
+function format(v, spec) {
+  if (spec === '' || spec === undefined) return str(v);
+  if (v && typeof v.__format__ === 'function') return v.__format__(spec);
+  const m = /^(?:(.)?([<>=^]))?([+\- ])?(#)?(0)?(\d+)?([,_])?(?:\.(\d+))?([bcdeEfFgGnosxX%])?$/su.exec(spec);
+  if (!m) throw err('ValueError', `Invalid format specifier '${spec}'`);
+  let [, fill, align, sign, alt, zero, width, grp, prec, ty] = m;
+  const isN = isNum(v);
+  if (zero && !align) { fill = '0'; align = '='; }
+  fill = fill || ' ';
+  let body, signStr = '';
+  if (ty === 's' || (!ty && !isN) || (ty === undefined && typeof v === 'string')) {
+    if (isN && ty === 's') throw err('ValueError', "Unknown format code 's' for object of type '" + typeName(v) + "'");
+    body = str(v); if (prec !== undefined) body = body.slice(0, +prec); align = align || '<';
+  } else {
+    if (!isN) throw err('ValueError', `Unknown format code '${ty}' for object of type '${typeName(v)}'`);
+    let n = num(v); const isF = v instanceof Float;
+    if (!ty) ty = isF ? (prec === undefined ? 'r' : 'g') : 'd';
+    if ('dxXobc'.includes(ty) && isF) throw err('ValueError', `Unknown format code '${ty}' for object of type 'float'`);
+    if (ty === 'c') { body = String.fromCodePoint(n); } else {
+      if (n < 0 || Object.is(n, -0)) { signStr = '-'; n = -n; } else if (sign === '+') signStr = '+'; else if (sign === ' ') signStr = ' ';
+      const p = prec === undefined ? 6 : +prec;
+      switch (ty) {
+        case 'd': body = String(n); break;
+        case 'x': body = (alt ? '0x' : '') + n.toString(16); break; case 'X': body = (alt ? '0X' : '') + n.toString(16).toUpperCase(); break;
+        case 'o': body = (alt ? '0o' : '') + n.toString(8); break; case 'b': body = (alt ? '0b' : '') + n.toString(2); break;
+        case 'f': case 'F': body = Number.isFinite(n) ? n.toFixed(p) : floatRepr(n); break;
+        case 'e': case 'E': { body = n.toExponential(p).replace(/e([+-])(\d)$/, 'e$10$2'); if (ty === 'E') body = body.toUpperCase(); break; }
+        case '%': body = (n * 100).toFixed(p) + '%'; break;
+        case 'g': case 'G': { const q = p === 0 ? 1 : p, ex = n === 0 ? 0 : Math.floor(Math.log10(n)); body = (ex < -4 || ex >= q) ? n.toExponential(q - 1).replace(/\.?0+e/, 'e').replace(/e([+-])(\d)$/, 'e$10$2') : String(+n.toPrecision(q)); break; }
+        case 'r': body = floatRepr(n); break;
+        default: body = String(n);
+      }
+      if (grp && /^\d/.test(body)) { const [ip, ...rest] = body.split('.'); body = group(ip, grp) + (rest.length ? '.' + rest.join('.') : ''); }
+    }
+    align = align || '>';
+  }
+  const w = width ? +width : 0, len = signStr.length + [...body].length;
+  if (len >= w) return signStr + body;
+  const pad = w - len;
+  if (align === '=') return signStr + fill.repeat(pad) + body;
+  if (align === '<') return signStr + body + fill.repeat(pad);
+  if (align === '^') { const l = Math.floor(pad / 2); return fill.repeat(l) + signStr + body + fill.repeat(pad - l); }
+  return fill.repeat(pad) + signStr + body;
+}
+function pctFormat(fmt, args) {
+  const vals = Array.isArray(args) && args.__t ? args : [args]; let i = 0;
+  return fmt.replace(/%([-+ 0#]*)(\d+)?(?:\.(\d+))?([sdirfxXoeEgG%])/g, (_, fl, w, p, ty) => {
+    if (ty === '%') return '%';
+    if (i >= vals.length) throw err('TypeError', 'not enough arguments for format string');
+    const v = vals[i++]; let s;
+    if (ty === 's') s = str(v); else if (ty === 'r') s = repr(v);
+    else if (ty === 'd' || ty === 'i') s = format(typeof v === 'number' || typeof v === 'boolean' ? v : Math.trunc(num(v)), (fl.includes('+') ? '+' : '') + 'd');
+    else s = format(v, (fl.includes('+') ? '+' : '') + '.' + (p === undefined ? 6 : p) + ty);
+    if (w && s.length < +w) s = fl.includes('-') ? s.padEnd(+w) : (fl.includes('0') && ty !== 's' ? s.padStart(+w, '0') : s.padStart(+w));
+    return s;
+  }) + (i < vals.length ? (() => { throw err('TypeError', 'not all arguments converted during string formatting'); })() : '');
+}
+function strFormat(s, ...args) {
+  let auto = 0;
+  return s.replace(/\{\{|\}\}|\{([^{}!:]*)(?:!([rsa]))?(?::([^{}]*))?\}/g, (m, name, conv, spec) => {
+    if (m === '{{') return '{'; if (m === '}}') return '}';
+    let idx = name === '' ? auto++ : name;
+    if (!/^\d+$/.test(idx)) throw err('KeyError', idx);
+    if (+idx >= args.length) throw err('IndexError', 'Replacement index ' + idx + ' out of range for positional args tuple');
+    let v = args[+idx]; if (conv === 'r') v = repr(v); else if (conv === 's') v = str(v);
+    return format(v, spec || '');
+  });
+}
+
+// ---- iteration & indexing ---------------------------------------------------------------------
+function iter(x) {
+  if (Array.isArray(x) || typeof x === 'string') return x;
+  if (x instanceof PyDict || x instanceof PySet) return x.keys();
+  if (x instanceof PyRange) return x;
+  if (x && typeof x[Symbol.iterator] === 'function') return x;
+  if (x && typeof x.__iter__ === 'function') {
+    const it = x.__iter__();
+    if (it && typeof it.__next__ === 'function') return (function* () { for (;;) { try { yield it.__next__(); } catch (e) { if (e instanceof E.StopIteration) return; throw e; } } })();
+    return iter(it);
+  }
+  throw err('TypeError', `'${typeName(x)}' object is not iterable`);
+}
+function unpack(x, n) {
+  const a = Array.isArray(x) ? x : Array.from(iter(x));
+  if (a.length > n) throw err('ValueError', `too many values to unpack (expected ${n})`);
+  if (a.length < n) throw err('ValueError', `not enough values to unpack (expected ${n}, got ${a.length})`);
+  return a;
+}
+function sliceIdx(len, s) {
+  const st = s.s === null ? 1 : num(s.s); if (st === 0) throw err('ValueError', 'slice step cannot be zero');
+  const cl = (v, d, lo, hi) => v === null ? d : (v = num(v), v < 0 ? Math.max(lo, v + len) : Math.min(hi, v));
+  return st > 0 ? [cl(s.l, 0, 0, len), cl(s.h, len, 0, len), st] : [cl(s.l, len - 1, -1, len - 1), cl(s.h, -1, -1, len - 1), st];
+}
+function sliceArr(a, s) {
+  const [lo, hi, st] = sliceIdx(a.length, s), r = [];
+  if (st > 0) for (let i = lo; i < hi; i += st) r.push(a[i]); else for (let i = lo; i > hi; i += st) r.push(a[i]);
+  return r;
+}
+function getitem(o, i) {
+  if (Array.isArray(o)) {
+    if (i instanceof Slice) { const r = sliceArr(o, i); if (o.__t) r.__t = true; return r; }
+    if (!isInt(i)) throw err('TypeError', `${o.__t ? 'tuple' : 'list'} indices must be integers or slices, not ${typeName(i)}`);
+    i = num(i); const j = i < 0 ? i + o.length : i;
+    if (j < 0 || j >= o.length) throw err('IndexError', `${o.__t ? 'tuple' : 'list'} index out of range`);
+    return o[j];
+  }
+  if (typeof o === 'string') {
+    const cs = /[\ud800-\udfff]/.test(o) ? Array.from(o) : o;
+    if (i instanceof Slice) { const r = sliceArr(Array.from(cs), i); return r.join(''); }
+    if (!isInt(i)) throw err('TypeError', `string indices must be integers, not '${typeName(i)}'`);
+    i = num(i); const j = i < 0 ? i + cs.length : i;
+    if (j < 0 || j >= cs.length) throw err('IndexError', 'string index out of range');
+    return cs[j];
+  }
+  if (o instanceof PyDict) { if (!o.has(i)) throw new E.KeyError(i); return o.get(i); }
+  if (o instanceof PyRange) { const a = Array.from(o); return getitem(a, i); }
+  if (o && typeof o.__getitem__ === 'function') return o.__getitem__(i);
+  throw err('TypeError', `'${typeName(o)}' object is not subscriptable`);
+}
+function setitem(o, i, v) {
+  if (Array.isArray(o) && !o.__t) {
+    if (i instanceof Slice) { const [lo, hi, st] = sliceIdx(o.length, i); if (st !== 1) throw err('ValueError', 'extended slice assignment not supported'); o.splice(lo, Math.max(0, hi - lo), ...iter(v)); return; }
+    i = num(i); const j = i < 0 ? i + o.length : i;
+    if (j < 0 || j >= o.length) throw err('IndexError', 'list assignment index out of range');
+    o[j] = v; return;
+  }
+  if (o instanceof PyDict) return o.set(i, v);
+  if (o && typeof o.__setitem__ === 'function') return o.__setitem__(i, v);
+  throw err('TypeError', `'${typeName(o)}' object does not support item assignment`);
+}
+function delitem(o, i) {
+  if (Array.isArray(o) && !o.__t) { i = num(i); const j = i < 0 ? i + o.length : i; if (j < 0 || j >= o.length) throw err('IndexError', 'list assignment index out of range'); o.splice(j, 1); return; }
+  if (o instanceof PyDict) { if (!o.delete(i)) throw new E.KeyError(i); return; }
+  if (o && typeof o.__delitem__ === 'function') return o.__delitem__(i);
+  throw err('TypeError', `'${typeName(o)}' object doesn't support item deletion`);
+}
+function contains(c, x) {
+  if (typeof c === 'string') { if (typeof x !== 'string') throw err('TypeError', `'in <string>' requires string as left operand, not ${typeName(x)}`); return c.includes(x); }
+  if (Array.isArray(c)) { for (const y of c) if (eq(y, x)) return true; return false; }
+  if (c instanceof HMap) return c.has(x);
+  if (c instanceof PyRange) { for (const y of c) if (y === num(x)) return true; return false; }
+  if (c && typeof c.__contains__ === 'function') return t(c.__contains__(x));
+  for (const y of iter(c)) if (eq(y, x)) return true;
+  return false;
+}
+function len(x) {
+  if (typeof x === 'string') return /[\ud800-\udfff]/.test(x) ? Array.from(x).length : x.length;
+  if (Array.isArray(x)) return x.length;
+  if (x instanceof HMap) return x.size;
+  if (x instanceof PyRange) return x.length;
+  if (x && typeof x.__len__ === 'function') return x.__len__();
+  throw err('TypeError', `object of type '${typeName(x)}' has no len()`);
+}
+
+// ---- attribute access & method tables -----------------------------------------------------------
+const wsSplit = s => s.split(/\s+/u).filter(Boolean);
+const [KWARGS] = [0];
+function ka(args) { const l = args[args.length - 1]; return l instanceof KW ? [args.slice(0, -1), l.o] : [args, {}]; }
+const needStr = (x, n) => { if (typeof x !== 'string') throw err('TypeError', `${n} arg must be str, not ${typeName(x)}`); return x; };
+const strm = {
+  upper: s => s.toUpperCase(), lower: s => s.toLowerCase(), title: s => s.toLowerCase().replace(/(^|[^a-z])([a-z])/g, (_, a, c) => a + c.toUpperCase()),
+  capitalize: s => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase(), swapcase: s => Array.from(s, c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()).join(''),
+  strip: (s, c) => c == null ? s.trim() : strm.rstrip(strm.lstrip(s, c), c),
+  lstrip: (s, c) => { if (c == null) return s.trimStart(); let i = 0; while (i < s.length && c.includes(s[i])) i++; return s.slice(i); },
+  rstrip: (s, c) => { if (c == null) return s.trimEnd(); let i = s.length; while (i > 0 && c.includes(s[i - 1])) i--; return s.slice(0, i); },
+  split(s, ...a) {
+    const [pa, kw] = ka(a); let sep = pa.length ? pa[0] : kw.sep, mx = pa.length > 1 ? pa[1] : kw.maxsplit; sep = sep === undefined ? null : sep; mx = mx === undefined ? -1 : mx;
+    if (sep === '') throw err('ValueError', 'empty separator');
+    if (sep === null) { if (mx < 0) return wsSplit(s); const out = []; let r = s.trimStart(); while (out.length < mx && r) { const m = /\s+/.exec(r); if (!m) break; out.push(r.slice(0, m.index)); r = r.slice(m.index + m[0].length); } if (r) out.push(r); return out; }
+    if (mx < 0) return s.split(sep); const parts = s.split(sep); return parts.length - 1 <= mx ? parts : [...parts.slice(0, mx), parts.slice(mx).join(sep)];
+  },
+  join(s, it) { const a = Array.from(iter(it)); a.forEach((x, i) => { if (typeof x !== 'string') throw err('TypeError', `sequence item ${i}: expected str instance, ${typeName(x)} found`); }); return a.join(s); },
+  replace(s, o, n, cnt) { needStr(o, 'replace() argument 1'); if (cnt === undefined || cnt < 0) return s.split(o).join(n); let r = '', i = 0; while (cnt-- > 0) { const j = s.indexOf(o, i); if (j < 0) break; r += s.slice(i, j) + n; i = j + o.length; } return r + s.slice(i); },
+  startswith: (s, p) => Array.isArray(p) ? p.some(x => s.startsWith(x)) : s.startsWith(needStr(p, 'startswith first')),
+  endswith: (s, p) => Array.isArray(p) ? p.some(x => s.endsWith(x)) : s.endsWith(needStr(p, 'endswith first')),
+  find: (s, x) => s.indexOf(x), rfind: (s, x) => s.lastIndexOf(x),
+  index: (s, x) => { const i = s.indexOf(x); if (i < 0) throw err('ValueError', 'substring not found'); return i; },
+  count: (s, x) => x === '' ? s.length + 1 : s.split(x).length - 1,
+  isdigit: s => /^\d+$/.test(s), isalpha: s => /^\p{L}+$/u.test(s), isalnum: s => /^[\p{L}\p{N}]+$/u.test(s), isspace: s => /^\s+$/.test(s),
+  isupper: s => /\p{L}/u.test(s) && s === s.toUpperCase(), islower: s => /\p{L}/u.test(s) && s === s.toLowerCase(),
+  zfill: (s, w) => { const sg = /^[+-]/.test(s) ? s[0] : ''; return sg + s.slice(sg.length).padStart(w - sg.length, '0'); },
+  center: (s, w, f = ' ') => { const p = w - s.length; if (p <= 0) return s; const l = Math.floor(p / 2) + (p & w & 1); return f.repeat(l) + s + f.repeat(p - l); },
+  ljust: (s, w, f = ' ') => s.padEnd(w, f), rjust: (s, w, f = ' ') => s.padStart(w, f),
+  splitlines: s => s.split(/\r?\n/).filter((x, i, a) => !(i === a.length - 1 && x === '')),
+  format: strFormat, encode: s => { throw err('NotImplementedError', 'bytes not supported yet'); },
+};
+const listm = {
+  append: (a, x) => { a.push(x); return null; }, extend: (a, x) => { for (const y of Array.from(iter(x))) a.push(y); return null; },
+  pop: (a, i = -1) => { if (!a.length) throw err('IndexError', 'pop from empty list'); const j = i < 0 ? i + a.length : i; if (j < 0 || j >= a.length) throw err('IndexError', 'pop index out of range'); return a.splice(j, 1)[0]; },
+  insert: (a, i, x) => { i = i < 0 ? Math.max(0, i + a.length) : Math.min(i, a.length); a.splice(i, 0, x); return null; },
+  remove: (a, x) => { const i = a.findIndex(y => eq(y, x)); if (i < 0) throw err('ValueError', 'list.remove(x): x not in list'); a.splice(i, 1); return null; },
+  index: (a, x) => { const i = a.findIndex(y => eq(y, x)); if (i < 0) throw err('ValueError', `${repr(x)} is not in list`); return i; },
+  count: (a, x) => a.filter(y => eq(y, x)).length, reverse: a => { a.reverse(); return null; }, copy: a => a.slice(), clear: a => { a.length = 0; return null; },
+  sort(a, ...r) { const [, kw] = ka(r); const s = sortedArr(a, kw.key, kw.reverse); for (let i = 0; i < s.length; i++) a[i] = s[i]; return null; },
+};
+const tuplem = { count: listm.count, index: (a, x) => { const i = a.findIndex(y => eq(y, x)); if (i < 0) throw err('ValueError', 'tuple.index(x): x not in tuple'); return i; } };
+const dictm = {
+  get: (d, k, dflt = null) => d.has(k) ? d.get(k) : dflt, keys: d => Array.from(d.keys()), values: d => Array.from(d.values()), items: d => Array.from(d.entries(), e => tuple([e[0], e[1]])),
+  pop: (d, k, ...r) => { if (d.has(k)) { const v = d.get(k); d.delete(k); return v; } if (r.length) return r[0]; throw new E.KeyError(k); },
+  update(d, o, ...r) { const [, kw] = ka([o, ...r]); if (o instanceof KW) o = undefined; if (o instanceof PyDict) for (const [k, v] of o.entries()) d.set(k, v); else if (o !== undefined) for (const p of iter(o)) { const [k, v] = unpack(p, 2); d.set(k, v); } for (const k in kw) d.set(k, kw[k]); return null; },
+  setdefault: (d, k, v = null) => { if (!d.has(k)) d.set(k, v); return d.get(k); }, copy: d => dict(Array.from(d.entries())), clear: d => { d.clear(); return null; },
+};
+const setm = {
+  add: (s, x) => { s.add(x); return null; }, discard: (s, x) => { s.delete(x); return null; }, remove: (s, x) => { if (!s.delete(x)) throw new E.KeyError(x); return null; },
+  union: (s, o) => set([...s.keys(), ...iter(o)]), intersection: (s, o) => { const q = set(iter(o)); return set([...s.keys()].filter(k => q.has(k))); },
+  difference: (s, o) => { const q = set(iter(o)); return set([...s.keys()].filter(k => !q.has(k))); }, copy: s => set(s.keys()),
+  update: (s, o) => { for (const x of iter(o)) s.add(x); return null; }, clear: s => { s.clear(); return null; },
+  issubset: (s, o) => { const q = set(iter(o)); return [...s.keys()].every(k => q.has(k)); }, pop: s => { for (const k of s.keys()) { s.delete(k); return k; } throw new E.KeyError('pop from an empty set'); },
+};
+const floatm = { is_integer: x => Number.isInteger(x.v) };
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+function getattr(o, n) {
+  if (o === null || o === undefined) throw err('AttributeError', `'NoneType' object has no attribute '${n}'`);
+  let tbl = typeof o === 'string' ? strm : Array.isArray(o) ? (o.__t ? tuplem : listm) : o instanceof PyDict ? dictm : o instanceof PySet ? setm : o instanceof Float ? floatm : null;
+  if (tbl) { const f = tbl[n]; if (!f) throw err('AttributeError', `'${typeName(o)}' object has no attribute '${n}'`); return (...a) => f(o, ...a); }
+  if (typeof o === 'function') {
+    if (n === '__name__') return o.__pyname;
+    if (n in o && n !== 'prototype') return o[n];
+    const v = o.prototype && o.prototype[n]; if (v !== undefined) return v.__cm ? v.bind(o) : v;
+    throw err('AttributeError', `type object '${o.__pyname}' has no attribute '${n}'`);
+  }
+  if (o instanceof PyRange && n in o) return o[n];
+  if (typeof o === 'object' && n in o) { const v = o[n]; return typeof v === 'function' && !hasOwn(o, n) && !v.__isclass ? v.bind(o) : v; }
+  if (n === '__class__') return o.constructor;
+  throw err('AttributeError', `'${typeName(o)}' object has no attribute '${n}'`);
+}
+const callmethod = (o, n, a) => getattr(o, n)(...a);
+function call(f, ...a) { if (typeof f !== 'function') throw err('TypeError', `'${typeName(f)}' object is not callable`); return f.__isclass ? newObj(f, a) : f(...a); }
+function newObj(cls, args) {
+  const o = new cls();
+  if (typeof o.__init__ === 'function') { const r = o.__init__(...args); if (r !== null && r !== undefined) throw err('TypeError', '__init__() should return None'); }
+  else if (args.length && !(o instanceof BaseException)) throw err('TypeError', `${cls.__pyname}() takes no arguments`);
+  return o;
+}
+const cls = (c, n) => { c.__isclass = true; c.__pyname = n; return c; };
+const fn = (f, n) => { f.__pyname = n; return f; };
+const exc = x => { if (typeof x === 'function' && x.__isclass && x.prototype instanceof BaseException) return newObj(x, []); if (x instanceof BaseException) return x; throw err('TypeError', 'exceptions must derive from BaseException'); };
+function wrap(e) { if (e instanceof RangeError && /call stack/i.test(e.message)) return err('RecursionError', 'maximum recursion depth exceeded'); return e; }
+const match = (e, types) => types.some(c => e instanceof c);
+
+// ---- builtins --------------------------------------------------------------------------------------
+function sortedArr(it, key, rev) {
+  const a = Array.from(iter(it)); const k = key == null ? null : key;
+  const ks = k ? a.map((x, i) => [call(k, x), x]) : a.map(x => [x, x]);
+  ks.sort((p, q) => lt(p[0], q[0]) ? -1 : lt(q[0], p[0]) ? 1 : 0);
+  if (t(rev)) { // stable reverse: reverse comparator, not array
+    const idx = a.map((x, i) => i); const kk = k ? a.map(x => call(k, x)) : a;
+    idx.sort((i, j) => lt(kk[j], kk[i]) ? -1 : lt(kk[i], kk[j]) ? 1 : 0); return idx.map(i => a[i]);
+  }
+  return ks.map(p => p[1]);
+}
+const roundHalfEven = x => { const r = Math.round(x); return (Math.abs(x % 1) === 0.5 && r % 2 !== 0) ? r - 1 : r; };
+const tp = (f, name) => { f.__pytype = name; f.__pyname = name; return f; };
+b.int = tp((x = 0, ...r) => {
+  const [pa, kw] = ka(r); const base = pa.length ? pa[0] : kw.base;
+  if (typeof x === 'string') {
+    const s = x.trim().replace(/_/g, ''), bs = base === undefined ? 10 : base;
+    const ok = bs === 10 ? /^[+-]?\d+$/.test(s) : /^[+-]?[0-9a-z]+$/i.test(s) && !Number.isNaN(parseInt(s, bs)) && s.toLowerCase().split('').every(c => parseInt(c, 36) < bs);
+    if (!ok) throw err('ValueError', `invalid literal for int() with base ${bs}: ${repr(x)}`);
+    return ichk(parseInt(s, bs));
+  }
+  if (x instanceof Float) { if (!Number.isFinite(x.v)) throw err(Number.isNaN(x.v) ? 'ValueError' : 'OverflowError', Number.isNaN(x.v) ? 'cannot convert float NaN to integer' : 'cannot convert float infinity to integer'); return ichk(Math.trunc(x.v)); }
+  if (isInt(x)) return +x;
+  if (x && typeof x.__int__ === 'function') return x.__int__();
+  throw err('TypeError', `int() argument must be a string, a bytes-like object or a real number, not '${typeName(x)}'`);
+}, 'int');
+b.float = tp((x = 0) => {
+  if (typeof x === 'string') {
+    const s = x.trim().toLowerCase().replace(/_/g, '');
+    if (/^[+-]?(inf|infinity)$/.test(s)) return F(s[0] === '-' ? -Infinity : Infinity); if (/^[+-]?nan$/.test(s)) return F(NaN);
+    if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(s)) throw err('ValueError', `could not convert string to float: ${repr(x)}`);
+    return F(parseFloat(s));
+  }
+  if (isNum(x)) return F(num(x));
+  if (x && typeof x.__float__ === 'function') return x.__float__();
+  throw err('TypeError', `float() argument must be a string or a real number, not '${typeName(x)}'`);
+}, 'float');
+b.str = tp((x = '') => str(x), 'str'); b.bool = tp(x => t(x), 'bool');
+b.list = tp((x) => x === undefined ? [] : Array.from(iter(x)), 'list'); b.tuple = tp(x => tuple(x === undefined ? [] : Array.from(iter(x))), 'tuple');
+b.set = tp(x => set(x === undefined ? [] : iter(x)), 'set');
+b.dict = tp((...a) => { const [pa, kw] = ka(a); const d = new PyDict(); if (pa.length) dictm.update(d, pa[0]); for (const k in kw) d.set(k, kw[k]); return d; }, 'dict');
+b.range = tp((...a) => {
+  a.forEach(x => { if (!isInt(x)) throw err('TypeError', `'${typeName(x)}' object cannot be interpreted as an integer`); }); a = a.map(Number);
+  if (a.length === 1) return new PyRange(0, a[0], 1);
+  if (a.length === 2) return new PyRange(a[0], a[1], 1);
+  if (a[2] === 0) throw err('ValueError', 'range() arg 3 must not be zero'); return new PyRange(a[0], a[1], a[2]);
+}, 'range');
+b.object = PyObject;
+b.print = (...a) => { const [pa, kw] = ka(a); const sep = kw.sep == null ? ' ' : kw.sep, end = kw.end == null ? '\n' : kw.end; io.write(pa.map(str).join(sep) + end); return null; };
+b.repr = repr; b.len = len; b.iter = x => { const i = iter(x); return i[Symbol.iterator](); };
+b.next = (it, ...d) => { const r = it.next(); if (!r.done) return r.value; if (d.length) return d[0]; throw err('StopIteration', ''); };
+b.abs = x => typeof x === 'number' ? Math.abs(x) : x instanceof Float ? F(Math.abs(x.v)) : typeof x === 'boolean' ? +x : (x && x.__abs__ ? x.__abs__() : (() => { throw err('TypeError', `bad operand type for abs(): '${typeName(x)}'`); })());
+b.sum = (it, ...r) => { const [pa, kw] = ka(r); let s = pa.length ? pa[0] : kw.start === undefined ? 0 : kw.start; for (const x of iter(it)) s = add(s, x); return s; };
+function minmax(name, pick) {
+  return (...a) => {
+    const [pa, kw] = ka(a); const items = pa.length === 1 ? Array.from(iter(pa[0])) : pa;
+    if (!items.length) { if ('default' in kw) return kw.default; throw err('ValueError', `${name}() iterable argument is empty`); }
+    let best = items[0], bk = kw.key ? call(kw.key, best) : best;
+    for (let i = 1; i < items.length; i++) { const k = kw.key ? call(kw.key, items[i]) : items[i]; if (pick(k, bk)) { best = items[i]; bk = k; } }
+    return best;
+  };
+}
+b.min = minmax('min', (k, bk) => lt(k, bk)); b.max = minmax('max', (k, bk) => gt(k, bk));
+b.sorted = (it, ...r) => { const [, kw] = ka(r); return sortedArr(it, kw.key, kw.reverse); };
+b.reversed = x => { if (x && typeof x.__reversed__ === 'function') return x.__reversed__(); const a = x instanceof PyRange ? Array.from(x) : typeof x === 'string' ? Array.from(x) : x; if (!Array.isArray(a)) throw err('TypeError', `'${typeName(x)}' object is not reversible`); return (function* () { for (let i = a.length - 1; i >= 0; i--) yield a[i]; })(); };
+b.enumerate = (it, ...r) => { const [pa, kw] = ka(r); let i = pa.length ? pa[0] : kw.start || 0; return (function* () { for (const x of iter(it)) yield tuple([i++, x]); })(); };
+b.zip = (...its) => (function* () { const is = its.map(x => iter(x)[Symbol.iterator]()); for (;;) { const row = []; for (const i of is) { const r = i.next(); if (r.done) return; row.push(r.value); } if (!row.length) return; yield tuple(row); } })();
+b.map = (f, ...its) => (function* () { const is = its.map(x => iter(x)[Symbol.iterator]()); for (;;) { const row = []; for (const i of is) { const r = i.next(); if (r.done) return; row.push(r.value); } yield call(f, ...row); } })();
+b.filter = (f, it) => (function* () { for (const x of iter(it)) if (f === null ? t(x) : t(call(f, x))) yield x; })();
+b.any = it => { for (const x of iter(it)) if (t(x)) return true; return false; }; b.all = it => { for (const x of iter(it)) if (!t(x)) return false; return true; };
+b.round = (x, ...r) => {
+  const [pa, kw] = ka(r); const nd = pa.length ? pa[0] : kw.ndigits;
+  if (!isNum(x)) throw err('TypeError', `type ${typeName(x)} doesn't define __round__ method`);
+  if (nd === undefined || nd === null) { if (x instanceof Float && !Number.isFinite(x.v)) throw err(Number.isNaN(x.v) ? 'ValueError' : 'OverflowError', 'cannot convert float to integer'); return ichk(roundHalfEven(num(x))); }
+  if (!(x instanceof Float)) { if (nd >= 0) return num(x); const m = Math.pow(10, -nd); return ichk(roundHalfEven(num(x) / m) * m); }
+  if (!Number.isFinite(x.v)) return x;
+  if (nd < 0) { const m = Math.pow(10, -nd); return F(roundHalfEven(x.v / m) * m); }
+  if (nd > 300) return x;
+  { // exact ties (decimal expansion ends precisely in 5) round half-even; everything else uses toFixed (exact expansion)
+    const sg = x.v < 0 ? -1 : 1, [ip, fp = ''] = Math.abs(x.v).toFixed(Math.min(100, nd + 30)).split('.');
+    if (fp[nd] === '5' && /^0*$/.test(fp.slice(nd + 1))) { let dg = BigInt(ip + fp.slice(0, nd)); if (dg % 2n === 1n) dg += 1n; return F(sg * Number(dg) / Math.pow(10, nd)); }
+  }
+  return F(Number(x.v.toFixed(nd)));
+};
+b.divmod = (a, c) => tuple([floordiv(a, c), mod(a, c)]);
+b.pow = (a, c, m) => { if (m === undefined) return pow(a, c); let r = 1n, x = BigInt(a) % BigInt(m), e = BigInt(c), M = BigInt(m); if (e < 0n) throw err('ValueError', 'negative exponent with modulus not supported'); while (e > 0n) { if (e & 1n) r = r * x % M; x = x * x % M; e >>= 1n; } return Number(r); };
+b.chr = i => String.fromCodePoint(i); b.ord = s => { if (typeof s !== 'string' || Array.from(s).length !== 1) throw err('TypeError', 'ord() expected a character'); return s.codePointAt(0); };
+b.hex = n => (n < 0 ? '-0x' : '0x') + Math.abs(n).toString(16); b.bin = n => (n < 0 ? '-0b' : '0b') + Math.abs(n).toString(2); b.oct = n => (n < 0 ? '-0o' : '0o') + Math.abs(n).toString(8);
+b.format = (v, s = '') => format(v, s);
+b.callable = x => typeof x === 'function' || (x && typeof x.__call__ === 'function');
+b.type = x => (x !== null && typeof x === 'object' && x.constructor && x.constructor.__pyname && !(x instanceof Float) && !Array.isArray(x) && !(x instanceof HMap) && !(x instanceof PyRange)) ? x.constructor : { __name__: typeName(x) };
+b.getattr = (o, n, ...d) => { try { return getattr(o, n); } catch (e) { if (d.length && e instanceof E.AttributeError) return d[0]; throw e; } };
+b.hasattr = (o, n) => { try { getattr(o, n); return true; } catch (e) { if (e instanceof E.AttributeError) return false; throw e; } };
+b.setattr = (o, n, v) => { o[n] = v; return null; };
+b.isinstance = (x, c) => {
+  if (Array.isArray(c) && c.__t) return c.some(k => b.isinstance(x, k));
+  if (typeof c !== 'function') throw err('TypeError', 'isinstance() arg 2 must be a type or tuple of types');
+  if (c.__pytype) { const tn = typeName(x); return tn === c.__pytype || (c.__pytype === 'int' && tn === 'bool'); }
+  return x instanceof c;
+};
+
+// ---- stdlib: math (first module; Phase 2 adds the rest) --------------------------------------------------
+const fl = x => { if (!isNum(x)) throw err('TypeError', `must be real number, not ${typeName(x)}`); return num(x); };
+const dom = () => err('ValueError', 'math domain error');
+const modules = {
+  math: {
+    __module: 'math', pi: F(Math.PI), e: F(Math.E), inf: F(Infinity), nan: F(NaN), tau: F(2 * Math.PI),
+    sqrt: x => { x = fl(x); if (x < 0) throw dom(); return F(Math.sqrt(x)); },
+    floor: x => ichk(Math.floor(fl(x))), ceil: x => ichk(Math.ceil(fl(x))), trunc: x => ichk(Math.trunc(fl(x))),
+    fabs: x => F(Math.abs(fl(x))), sin: x => F(Math.sin(fl(x))), cos: x => F(Math.cos(fl(x))), tan: x => F(Math.tan(fl(x))),
+    atan: x => F(Math.atan(fl(x))), atan2: (y, x) => F(Math.atan2(fl(y), fl(x))), exp: x => F(Math.exp(fl(x))),
+    asin: x => { x = fl(x); if (Math.abs(x) > 1) throw dom(); return F(Math.asin(x)); }, acos: x => { x = fl(x); if (Math.abs(x) > 1) throw dom(); return F(Math.acos(x)); },
+    log: (x, base) => { x = fl(x); if (x <= 0) throw dom(); return F(base === undefined ? Math.log(x) : Math.log(x) / Math.log(fl(base))); },
+    log2: x => { x = fl(x); if (x <= 0) throw dom(); return F(Math.log2(x)); }, log10: x => { x = fl(x); if (x <= 0) throw dom(); return F(Math.log10(x)); },
+    pow: (x, y) => F(Math.pow(fl(x), fl(y))), hypot: (...a) => F(Math.hypot(...a.map(fl))), radians: x => F(fl(x) * Math.PI / 180), degrees: x => F(fl(x) * 180 / Math.PI),
+    isnan: x => Number.isNaN(fl(x)), isinf: x => Math.abs(fl(x)) === Infinity, isfinite: x => Number.isFinite(fl(x)),
+    gcd: (a, c) => { a = Math.abs(a); c = Math.abs(c); while (c) [a, c] = [c, a % c]; return a; },
+    factorial: n => { if (!isInt(n)) throw err('TypeError', "'float' object cannot be interpreted as an integer"); if (n < 0) throw err('ValueError', 'factorial() not defined for negative values'); let r = 1; for (let i = 2; i <= n; i++) r = ichk(r * i); return r; },
+    isqrt: n => { if (n < 0) throw err('ValueError', 'isqrt() argument must be nonnegative'); let r = Math.floor(Math.sqrt(n)); while (r * r > n) r--; while ((r + 1) * (r + 1) <= n) r++; return r; },
+  },
+};
+
+// ---- I/O and program runner ---------------------------------------------------------------------------------
+const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
+let buf = [], bufLen = 0;
+const writeFd = (fd, s) => { const fs = require('fs'); const data = Buffer.from(s); let off = 0; while (off < data.length) { try { off += fs.writeSync(fd, data, off); } catch (e) { if (e.code !== 'EAGAIN') throw e; } } };
+const io = {
+  write(s) { if (!isNode) { console.log(s); return; } buf.push(s); bufLen += s.length; if (bufLen > 65536) io.flush(); },
+  err(s) { if (!isNode) { console.error(s); return; } io.flush(); writeFd(2, s); },
+  flush() { if (isNode && buf.length) { writeFd(1, buf.join('')); buf = []; bufLen = 0; } },
+};
+function run(main) {
+  try { main(); } catch (e0) {
+    const e = wrap(e0);
+    if (e instanceof BaseException) { const m = str(e); io.err('Traceback (most recent call last):\n  <py2web: traceback not tracked>\n' + typeName(e) + (m ? ': ' + m : '') + '\n'); }
+    else io.err('py2web internal error: ' + (e && e.stack || e) + '\n');
+    if (isNode) process.exitCode = 1;
+  } finally { io.flush(); }
+}
+
+return { Float, F, KW, Slice, Object: PyObject, b, io, run, modules, tuple, dict, set, t, eq, lt, le, gt, ge, and, or,
+  add, sub, mul, div, floordiv, mod, pow, band, bor, bxor, shl, shr, neg, pos, inv, iadd,
+  str, repr, format, iter, unpack, slice: (l, h, s) => new Slice(l, h, s), getitem, setitem, delitem, contains,
+  getattr, callmethod, call, new: newObj, cls, fn, exc, wrap, match, kw: o => new KW(o),
+  rangeInt: x => { if (!isInt(x)) throw err('TypeError', `'${typeName(x)}' object cannot be interpreted as an integer`); return +x; } };
+})();
+
+(function(){const o=document.getElementById('out');py.io.write=s=>{o.appendChild(document.createTextNode(s));};py.io.err=s=>{const e=document.createElement('span');e.className='e';e.textContent=s;o.appendChild(e);};})();
+py.run(() => {
+
+  py.b.print("THIS MODULE IS WORKING");
+});
+
+</script></body></html>
